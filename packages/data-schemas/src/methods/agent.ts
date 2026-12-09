@@ -36,6 +36,7 @@ import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { releaseAgentFavorites } from '~/utils/favorites';
 import { holdFiles, holdScope } from './fileHolds';
 import { filterExistingSkillIds } from './skill';
+import { untrackInstalls } from './installs';
 import logger from '~/config/winston';
 
 const { mcp_delimiter } = Constants;
@@ -2264,6 +2265,11 @@ export function createAgentMethods(
         }),
       ]);
       try {
+        await untrackInstalls(mongoose, ResourceType.AGENT, [agent._id]);
+      } catch (error) {
+        logger.error('[deleteAgent] Error untracking marketplace installs', error);
+      }
+      try {
         await removeAgentIdsFromEdges(Agent, [deletedAgent.id], deletedAgent.tenantId ?? null);
       } catch (error) {
         logger.error('[deleteAgent] Error removing agent references', error);
@@ -2360,6 +2366,7 @@ export function createAgentMethods(
       }
 
       await Agent.deleteMany({ _id: { $in: agentObjectIds } });
+      await untrackInstalls(mongoose, ResourceType.AGENT, agentObjectIds);
       /** ACL entries are the retry discovery key for sole-owned agents, so they go last. */
       await AclEntry.deleteMany({
         resourceType: { $in: [ResourceType.AGENT, ResourceType.REMOTE_AGENT] },
