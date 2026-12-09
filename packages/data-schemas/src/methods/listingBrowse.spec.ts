@@ -62,7 +62,7 @@ async function seed(entry: Seed): Promise<Types.ObjectId> {
 const share = (id: Types.ObjectId) =>
   acl.grantPermission(PrincipalType.USER, VIEWER, ResourceType.LISTING, id, 1, AUTHOR);
 
-const principals = [{ principalType: PrincipalType.USER, principalId: VIEWER }];
+const principals = [{ principalType: PrincipalType.USER, principalId: VIEWER.toString() }];
 
 const params = (extra: Partial<BrowseListingsParams> = {}): BrowseListingsParams => ({
   viewerId: VIEWER.toString(),
@@ -154,6 +154,13 @@ describe('browseListings', () => {
         ok: false,
         error: { code: ListingCursorErrorCodes.INVALID },
       });
+      const forged = Buffer.from(
+        JSON.stringify({ v: 1, o: 'newest', a: { k: 9e15, id: 'a'.repeat(24) } }),
+      ).toString('base64url');
+      expect(await browse.browseListings(params({ cursor: forged }))).toEqual({
+        ok: false,
+        error: { code: ListingCursorErrorCodes.INVALID },
+      });
     });
   });
 
@@ -166,11 +173,56 @@ describe('browseListings', () => {
       const first = await browse.browseListings(params({ sort: 'popular', limit: 2 }));
       const cursor = first.ok ? (first.value.nextCursor ?? undefined) : undefined;
       /* Created last, so its id is the largest: at the cursor's count it sorts before 'b'. */
-      await Listing.updateOne({ _id: late }, { $set: { 'stats.installs': 5 } });
+      await Listing.updateOne(
+        { _id: late },
+        { $set: { 'stats.installs': 5, installsRaisedAt: new Date() } },
+      );
 
       const next = await browse.browseListings(params({ sort: 'popular', limit: 2, cursor }));
       const slugs = next.ok ? next.value.items.map((row) => row.slug) : [];
       expect(slugs).toContain('late');
+    });
+  });
+
+  it('restarts the popular walk when more listings rose than one catch-up can carry', async () => {
+    await inTenant('t1', async () => {
+      await seed({ slug: 'top', day: 1, installs: 9 });
+      for (let i = 0; i < 201; i++) {
+        await seed({ slug: `low-${i}`, day: 2, installs: 0 });
+      }
+      const first = await browse.browseListings(params({ sort: 'popular', limit: 1 }));
+      const cursor = first.ok ? (first.value.nextCursor ?? undefined) : undefined;
+      /** Edits alone are not a rise: the walk goes on. */
+      await Listing.updateMany({ slug: /^low-/ }, { $set: { 'card.summary': 'edited' } });
+      const edited = await browse.browseListings(params({ sort: 'popular', limit: 1, cursor }));
+      expect(edited.ok).toBe(true);
+
+      await Listing.updateMany(
+        { slug: /^low-/ },
+        { $set: { 'stats.installs': 9, installsRaisedAt: new Date() } },
+      );
+
+      expect(await browse.browseListings(params({ sort: 'popular', limit: 1, cursor }))).toEqual({
+        ok: false,
+        error: { code: ListingCursorErrorCodes.ORDERING_MISMATCH },
+      });
+      /** The limit is configurable: a larger one carries the same climbers. */
+      const roomy = await browse.browseListings(
+        params({ sort: 'popular', limit: 1, cursor, catchUpLimit: 300 }),
+      );
+      expect(roomy.ok).toBe(true);
+    });
+  });
+
+  it('reads at most the capped number of shared listings, newest first', async () => {
+    await inTenant('t1', async () => {
+      const older = await seed({ slug: 'older-shared', day: 1, visibility: 'shared' });
+      const newer = await seed({ slug: 'newer-shared', day: 2, visibility: 'shared' });
+      await share(older);
+      await share(newer);
+      const result = await browse.browseListings(params({ shared: true, maxSharedIds: 1 }));
+      expect(result.ok && result.value.items.map((item) => item.slug)).toEqual(['newer-shared']);
+      expect(result.ok && result.value.truncated).toBe(true);
     });
   });
 

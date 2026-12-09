@@ -1,6 +1,7 @@
 import { Types } from 'mongoose';
 import {
   ResourceType,
+  PrincipalType,
   PermissionBits,
   ListingErrorCodes,
   ListingCursorErrorCodes,
@@ -27,9 +28,9 @@ export const LISTING_PROMOTED_CAP = 24;
  * It covers clock disagreement and write latency; a listing inside it is at worst served twice,
  * which the client drops.
  */
-const RISE_MARGIN_MS = 5_000;
+export const LISTING_RISE_MARGIN_MS = 5_000;
 /** Most listings one popular page serves again because they climbed past its cursor. */
-const CATCH_UP_LIMIT = 200;
+export const LISTING_CATCH_UP_LIMIT = 200;
 /**
  * Cursor version. It is part of the ordering identity: bump it whenever an ordering's meaning
  * changes, and cursors of the old version fail as `cursor_ordering_mismatch`.
@@ -82,7 +83,21 @@ const plain = <T extends { _id: Types.ObjectId; ownerId: Types.ObjectId }>(
   ownerId: row.ownerId.toString(),
 });
 
-type Principal = { principalType: string; principalId?: string | Types.ObjectId };
+export type ListingPrincipal = { principalType: string; principalId?: string };
+type Principal = ListingPrincipal;
+export type AclPrincipal = { principalType: string; principalId?: string | Types.ObjectId };
+
+/** String principal ids as the ACL stores them: ObjectIds for users and groups, names for roles. */
+export const toAcl = (principals: Principal[]): AclPrincipal[] =>
+  principals.map(({ principalType, principalId }) => ({
+    principalType,
+    principalId:
+      principalId != null &&
+      principalType !== PrincipalType.ROLE &&
+      Types.ObjectId.isValid(principalId)
+        ? new Types.ObjectId(principalId)
+        : principalId,
+  }));
 type Fail = { ok: false; error: { code: ListingCursorErrorCode } };
 
 export interface BrowseListingsParams {
@@ -100,6 +115,10 @@ export interface BrowseListingsParams {
   maxSharedIds?: number;
   /** `marketplace.browse.maxSearchCandidates`; defaults to `LISTING_SEARCH_CANDIDATES`. */
   maxSearchCandidates?: number;
+  /** `marketplace.browse.riseMarginMs`; defaults to `LISTING_RISE_MARGIN_MS`. */
+  riseMarginMs?: number;
+  /** `marketplace.browse.catchUpLimit`; defaults to `LISTING_CATCH_UP_LIMIT`. */
+  catchUpLimit?: number;
 }
 
 export type BrowseListingsResult =
@@ -134,10 +153,12 @@ export type ListingDetailResult =
 
 export interface ListingBrowseDeps {
   findAccessibleResources: (
-    principals: Principal[],
+    principals: AclPrincipal[],
     resourceType: string,
     requiredPermBit: number,
     resourceIds?: Types.ObjectId[],
+    readPrimary?: boolean,
+    limit?: number,
   ) => Promise<Types.ObjectId[]>;
 }
 
@@ -206,6 +227,10 @@ function atOrBeforePosition(pos: Position): Record<string, unknown> {
   };
 }
 
+/** Latest instant a Date holds, less the widest rise margin a read subtracts from `at`. */
+const MAX_TIME = 8.64e15 - 600_000;
+const inRange = (value: number): boolean => Number.isFinite(value) && Math.abs(value) <= MAX_TIME;
+
 function isPosition(value: unknown): value is Position | null | undefined {
   if (value == null) {
     return true;
@@ -213,7 +238,7 @@ function isPosition(value: unknown): value is Position | null | undefined {
   const pos = value as Position;
   return (
     typeof pos.k === 'number' &&
-    Number.isFinite(pos.k) &&
+    inRange(pos.k) &&
     typeof pos.id === 'string' &&
     /^[0-9a-f]{24}$/i.test(pos.id)
   );
@@ -248,7 +273,7 @@ function decodeCursor(raw: string | undefined, ordering: string): Decoded {
     return { ok: false, error: { code: ListingCursorErrorCodes.ORDERING_MISMATCH } };
   }
   const offsetOk = parsed.off === undefined || (Number.isInteger(parsed.off) && parsed.off >= 0);
-  const atOk = parsed.at === undefined || Number.isFinite(parsed.at);
+  const atOk = parsed.at === undefined || (typeof parsed.at === 'number' && inRange(parsed.at));
   if (!isPosition(parsed.a) || !isPosition(parsed.b) || !offsetOk || !atOk) {
     return { ok: false, error: { code: ListingCursorErrorCodes.INVALID } };
   }
@@ -284,18 +309,18 @@ export function createListingBrowseMethods(
       .lean<RawRow[]>()
       .then((rows) => rows.map(plain));
 
-  /** The caller's viewable listing ids, newest created first, capped. */
+  /** The caller's viewable listing ids, newest created first, capped in the ACL read itself. */
   async function viewableIds(principals: Principal[], cap: number) {
     const found = await deps.findAccessibleResources(
-      principals,
+      toAcl(principals),
       ResourceType.LISTING,
       PermissionBits.VIEW,
+      undefined,
+      false,
+      cap + 1,
     );
     const truncated = found.length > cap;
-    const ids = truncated
-      ? [...found].sort((a, b) => (a.toString() < b.toString() ? 1 : -1)).slice(0, cap)
-      : found;
-    return { ids, truncated };
+    return { ids: truncated ? found.slice(0, cap) : found, truncated };
   }
 
   /**
@@ -423,7 +448,8 @@ export function createListingBrowseMethods(
     }
 
     const caughtUp = new Set<string>();
-    let capped = false;
+    const riseMargin = params.riseMarginMs ?? LISTING_RISE_MARGIN_MS;
+    const catchUpLimit = params.catchUpLimit ?? LISTING_CATCH_UP_LIMIT;
     const furthest = [cursor?.a, cursor?.b]
       .filter((pos): pos is Position => pos != null)
       .sort((x, y) => x.k - y.k || (x.id < y.id ? -1 : 1))[0];
@@ -434,7 +460,7 @@ export function createListingBrowseMethods(
             ...published,
             /** "Shared with me" never lists the caller's own listings, here as in Branch B. */
             ...(params.shared && { ownerId: { $ne: owner } }),
-            updatedAt: { $gte: new Date(cursor.at - RISE_MARGIN_MS) },
+            installsRaisedAt: { $gte: new Date(cursor.at - riseMargin) },
             $and: [
               atOrBeforePosition(furthest),
               {
@@ -448,10 +474,13 @@ export function createListingBrowseMethods(
           BROWSE_PROJECTION,
         )
         .sort({ 'stats.installs': -1, _id: -1 })
-        .limit(CATCH_UP_LIMIT)
+        .limit(catchUpLimit + 1)
         .lean<RawRow[]>()
         .then((rows) => rows.map(plain));
-      capped = rose.length >= CATCH_UP_LIMIT;
+      /** More climbers than one page can carry: the walk restarts from the top, as agents do. */
+      if (rose.length > catchUpLimit) {
+        return { ok: false, error: { code: ListingCursorErrorCodes.ORDERING_MISMATCH } };
+      }
       for (const row of rose) {
         const id = row._id.toString();
         if (!pool.has(id)) {
@@ -481,8 +510,7 @@ export function createListingBrowseMethods(
           o: ordering,
           a: advance(fromA, cursor?.a),
           b: advance(fromB, cursor?.b),
-          /** A capped catch-up leaves risen rows unserved: keep the old mark so the next page finds them. */
-          ...(order === 'popular' && { at: capped && cursor?.at != null ? cursor.at : readAt }),
+          ...(order === 'popular' && { at: readAt }),
         })
       : null;
     return { ok: true, value: { items, nextCursor, truncated: shared.truncated } };
@@ -552,7 +580,7 @@ export function createListingBrowseMethods(
                 .principals()
                 .then((principals) =>
                   deps.findAccessibleResources(
-                    principals,
+                    toAcl(principals),
                     ResourceType.LISTING,
                     PermissionBits.VIEW,
                     [new Types.ObjectId(listing._id)],
